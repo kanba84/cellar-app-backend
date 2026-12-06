@@ -1,18 +1,26 @@
 ---
 name: wine-registration
-description: Register a wine and a physical bottle in CellarApp using wine-label information, without sending images through MCP, only after matching the cellar and receiving explicit confirmation.
+description: Register a wine and a physical bottle in CellarApp using a label image uploaded through the CellarApp MCP App, only after matching the cellar and receiving explicit confirmation.
 ---
 
 # Wine registration for CellarApp
 
-Use this Skill only with the CellarApp MCP server tools `search_wines`,
-`register_bottle`, and `register_wine_and_bottle`.
+Use this Skill only with the CellarApp MCP server tools
+`start_wine_registration`, `upload_pending_wine_label_image`,
+`get_pending_wine_label_image`, `cancel_pending_wine_label_image`,
+`search_wines`, `register_bottle`, and `register_wine_and_bottle`.
 
 ## Extract and verify
 
-If an image is available in the conversation, inspect it locally and record
-producer, cuvee/name, vintage, country, region, appellation, and grape varieties
-when legible. Never send, encode, or attach image bytes to an MCP tool call.
+Start by calling `start_wine_registration` and ask the user to select or take a
+label photo in its MCP App. The app uploads the selected image using
+`upload_pending_wine_label_image`. Then call `get_pending_wine_label_image` with the
+returned `upload_id`; inspect the returned MCP Image Content itself before
+extracting label details. Do not assume the uploaded image is automatically in
+the model context, and never copy its bytes into ordinary text.
+
+Record producer, cuvee/name, vintage, country, region, appellation, and grape
+varieties when legible.
 Mark each value as one of:
 
 - **Visible on image**: directly readable from the user's image.
@@ -46,8 +54,7 @@ when the required country or wine type cannot be identified confidently.
 4. If there is exactly one well-supported existing wine, propose adding only a
    bottle to that `wine_id`. Do not edit the existing wine.
 5. If the cellar search finds no plausible candidate and required fields are
-   established, propose a new wine plus its first bottle. The label image will
-   not be sent to or stored by the MCP registration tool.
+   established, propose a new wine plus its first bottle.
 
 ## Approval is mandatory
 
@@ -58,7 +65,7 @@ Before calling either write tool, show the user:
 - all wine values with their evidence labels, including an explicit unknown
   vintage when applicable;
 - bottle state, row, column, and note;
-- for a new wine, state explicitly that no image will be sent or stored.
+- that the selected temporary label image will be attached to the wine.
 
 Ask for an explicit affirmative confirmation of those exact details. A
 question, silence, uncertainty, or an ambiguous reply is not approval. If any
@@ -69,19 +76,21 @@ operational safeguards, not a server-side authorization token.
 
 ## Image handling
 
-The image may be inspected in the conversation to identify the wine, but it
-must remain in the client and must never be sent to MCP, including as
-base64-encoded text or any other image argument. The registration tools do not
-accept or store label images; a newly registered wine will have no image URL
-from this workflow. If the image cannot be inspected and required wine details
-cannot otherwise be established, ask the user for the missing information.
+The image must be selected inside the MCP App, uploaded to the server, and
+retrieved with `get_pending_wine_label_image` before analysis. The image is returned
+as MCP Image Content, not as base64 text. If it cannot be retrieved or
+inspected, do not claim to have analyzed it; ask the user to retry or provide
+the missing information. Cancel the pending upload with
+`cancel_pending_wine_label_image` if the user declines registration. Unregistered
+images expire after 24 hours.
 
 ## Write once and recover safely
 
 - After approval, call exactly one relevant write tool once. Use
   `register_bottle` for a matched existing wine; use
-  `register_wine_and_bottle` only for a clear new wine. Never call both for the
-  same registration.
+  `register_wine_and_bottle` only for a clear new wine. Include
+  `pending_wine_label_image_id` from the upload in that call to attach the image. Never
+  call both for the same registration.
 - Provide only known values and valid IDs returned by CellarApp. Do not fill
   unknown facts with guesses.
 - An optional `idempotency_key` makes an identical request replay-safe. If the

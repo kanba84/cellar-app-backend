@@ -63,6 +63,23 @@ func (s *Service) SearchWines(producer, name string, vintage *int, countryID *ui
 }
 
 func (s *Service) RegisterBottle(ctx context.Context, wineID uint, bottle model.Bottle, idempotencyKey, requestHash string) (model.Bottle, error) {
+	return s.registerBottle(ctx, wineID, bottle, idempotencyKey, requestHash, nil)
+}
+
+func (s *Service) RegisterBottleWithLabelImage(ctx context.Context, wineID uint, bottle model.Bottle, idempotencyKey, requestHash, imageID, ownerID, sessionID string) (model.Bottle, error) {
+	finalize, startImageProcessing := s.pendingWineLabelImageRegistrationFinalizer(imageID, ownerID, sessionID)
+	registered, err := s.registerBottle(ctx, wineID, bottle, idempotencyKey, requestHash, finalize)
+	if err != nil {
+		if errors.Is(err, ErrCommitOutcomeUnknown) {
+			startImageProcessing()
+		}
+		return model.Bottle{}, err
+	}
+	startImageProcessing()
+	return registered, nil
+}
+
+func (s *Service) registerBottle(ctx context.Context, wineID uint, bottle model.Bottle, idempotencyKey, requestHash string, finalize repository.MCPRegistrationFinalizer) (model.Bottle, error) {
 	if err := validateRegistrationIdempotency(idempotencyKey, requestHash); err != nil {
 		return model.Bottle{}, err
 	}
@@ -83,11 +100,31 @@ func (s *Service) RegisterBottle(ctx context.Context, wineID uint, bottle model.
 	opened := bottle.IsOpened != nil && *bottle.IsOpened
 	bottle.IsOpened = &opened
 	wine := model.Wine{ID: wineID}
-	registered, _, err := s.createRegistration(ctx, &wine, &bottle, idempotencyKey, requestHash)
+	registered, _, err := s.createRegistration(ctx, &wine, &bottle, idempotencyKey, requestHash, finalize)
 	return registered, err
 }
 
 func (s *Service) RegisterWineAndBottle(ctx context.Context, request dto.CreateWineWithBottleRequest, idempotencyKey, requestHash string) (model.Wine, model.Bottle, error) {
+	return s.registerWineAndBottle(ctx, request, idempotencyKey, requestHash, nil)
+}
+
+func (s *Service) RegisterWineAndBottleWithLabelImage(ctx context.Context, request dto.CreateWineWithBottleRequest, idempotencyKey, requestHash, imageID, ownerID, sessionID string) (model.Wine, model.Bottle, error) {
+	finalize, startImageProcessing := s.pendingWineLabelImageRegistrationFinalizer(imageID, ownerID, sessionID)
+	wine, bottle, err := s.registerWineAndBottle(ctx, request, idempotencyKey, requestHash, finalize)
+	if err != nil {
+		if errors.Is(err, ErrCommitOutcomeUnknown) {
+			startImageProcessing()
+		}
+		return model.Wine{}, model.Bottle{}, err
+	}
+	if startImageProcessing() {
+		imageURL := pendingWineLabelImageProcessingURL(imageID)
+		wine.LabelImageURL = &imageURL
+	}
+	return wine, bottle, nil
+}
+
+func (s *Service) registerWineAndBottle(ctx context.Context, request dto.CreateWineWithBottleRequest, idempotencyKey, requestHash string, finalize repository.MCPRegistrationFinalizer) (model.Wine, model.Bottle, error) {
 	if err := validateRegistrationIdempotency(idempotencyKey, requestHash); err != nil {
 		return model.Wine{}, model.Bottle{}, err
 	}
@@ -117,7 +154,7 @@ func (s *Service) RegisterWineAndBottle(ctx context.Context, request dto.CreateW
 		}
 	}
 
-	registeredBottle, replayed, err := s.createRegistration(ctx, &wine, &bottle, idempotencyKey, requestHash)
+	registeredBottle, replayed, err := s.createRegistration(ctx, &wine, &bottle, idempotencyKey, requestHash, finalize)
 	if err != nil {
 		return model.Wine{}, model.Bottle{}, err
 	}
@@ -127,12 +164,12 @@ func (s *Service) RegisterWineAndBottle(ctx context.Context, request dto.CreateW
 	return wine, bottle, nil
 }
 
-func (s *Service) createRegistration(ctx context.Context, wine *model.Wine, bottle *model.Bottle, key, requestHash string) (model.Bottle, bool, error) {
+func (s *Service) createRegistration(ctx context.Context, wine *model.Wine, bottle *model.Bottle, key, requestHash string, finalize repository.MCPRegistrationFinalizer) (model.Bottle, bool, error) {
 	grapeNames := make([]string, 0, len(wine.WineGrapes))
 	for _, grape := range wine.WineGrapes {
 		grapeNames = append(grapeNames, grape.Grape.Name)
 	}
-	replayed, err := s.WineRepo.CreateMCPRegistration(ctx, wine, bottle, key, requestHash, grapeNames)
+	replayed, err := s.WineRepo.CreateMCPRegistrationWithFinalizer(ctx, wine, bottle, key, requestHash, grapeNames, finalize)
 	if err != nil {
 		if errors.Is(err, ErrIdempotencyConflict) {
 			return model.Bottle{}, false, err

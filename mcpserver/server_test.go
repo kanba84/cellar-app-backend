@@ -14,7 +14,10 @@ import (
 )
 
 type testReadService struct{ ReadOnlyService }
-type testWriteService struct{ WriteService }
+type testWriteService struct {
+	WriteService
+	PendingWineLabelImageService
+}
 
 func TestRegistrationToolsPublishedWithSafeSchemasAndAnnotations(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "test"}, nil)
@@ -44,7 +47,10 @@ func TestRegistrationToolsPublishedWithSafeSchemasAndAnnotations(t *testing.T) {
 	for _, tool := range tools.Tools {
 		found[tool.Name] = tool
 	}
-	for _, name := range []string{"list_wines", "search_wines", "register_bottle", "register_wine_and_bottle"} {
+	for _, name := range []string{
+		"list_wines", "search_wines", "register_bottle", "register_wine_and_bottle",
+		"start_wine_registration", "upload_pending_wine_label_image", "get_pending_wine_label_image", "cancel_pending_wine_label_image",
+	} {
 		if found[name] == nil {
 			t.Errorf("tool %q was not published", name)
 		}
@@ -82,8 +88,11 @@ func TestRegistrationToolsPublishedWithSafeSchemasAndAnnotations(t *testing.T) {
 			t.Errorf("registration schema must not accept image field %q", imageField)
 		}
 	}
-	if !strings.Contains(found["register_wine_and_bottle"].Description, "without sending or storing a label image") {
-		t.Error("registration tool description must state that images are not sent or stored")
+	if !strings.Contains(found["register_wine_and_bottle"].Description, "pending_wine_label_image_id") {
+		t.Error("registration tool description must document pending image attachment")
+	}
+	if !found["get_pending_wine_label_image"].Annotations.ReadOnlyHint {
+		t.Error("get_pending_wine_label_image must be marked read-only")
 	}
 }
 
@@ -142,7 +151,7 @@ func TestSkillDocumentsHoldScenarios(t *testing.T) {
 		"More than one plausible cellar candidate",
 		"conversation-level approval",
 		"do not blindly retry",
-		"must never be sent to MCP",
+		"Do not assume the uploaded image is automatically in the model context",
 	} {
 		if !bytes.Contains([]byte(strings.Join(strings.Fields(string(content)), " ")), []byte(expected)) {
 			t.Errorf("Skill missing required hold instruction %q", expected)
