@@ -42,6 +42,21 @@ type MCPRegistration struct {
 	CreatedAt      time.Time `gorm:"not null;autoCreateTime"`
 }
 
+type PendingWineLabelImage struct {
+	ID        string    `gorm:"size:36;primaryKey"`
+	OwnerID   string    `gorm:"type:text;not null;index:idx_pending_wine_label_images_owner_session"`
+	SessionID string    `gorm:"size:255;not null;index:idx_pending_wine_label_images_owner_session"`
+	MIMEType  string    `gorm:"size:32;not null"`
+	Status    string    `gorm:"size:16;not null;default:pending;index:idx_pending_wine_label_images_status_expiry"`
+	ExpiresAt time.Time `gorm:"not null;index:idx_pending_wine_label_images_status_expiry"`
+	WineID    *uint     `gorm:"type:integer"`
+	CreatedAt time.Time `gorm:"not null;autoCreateTime"`
+}
+
+func (PendingWineLabelImage) TableName() string {
+	return "pending_wine_label_images"
+}
+
 type WineType struct {
 	ID   uint   `gorm:"type:integer;primaryKey"`
 	Name string `gorm:"size:255;not null;uniqueIndex"`

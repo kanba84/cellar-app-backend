@@ -141,6 +141,12 @@ func (r *WineRepository) FindMCPRegistration(key string) (*model.MCPRegistration
 }
 
 func (r *WineRepository) CreateMCPRegistration(ctx context.Context, wine *model.Wine, bottle *model.Bottle, key, requestHash string, grapeNames []string) (bool, error) {
+	return r.CreateMCPRegistrationWithFinalizer(ctx, wine, bottle, key, requestHash, grapeNames, nil)
+}
+
+type MCPRegistrationFinalizer func(*gorm.DB, uint) error
+
+func (r *WineRepository) CreateMCPRegistrationWithFinalizer(ctx context.Context, wine *model.Wine, bottle *model.Bottle, key, requestHash string, grapeNames []string, finalize MCPRegistrationFinalizer) (bool, error) {
 	transactionBodySucceeded := false
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if key != "" {
@@ -173,6 +179,11 @@ func (r *WineRepository) CreateMCPRegistration(ctx context.Context, wine *model.
 				WineID:         wine.ID,
 				BottleID:       bottle.ID,
 			}).Error; err != nil {
+				return err
+			}
+		}
+		if finalize != nil {
+			if err := finalize(tx, wine.ID); err != nil {
 				return err
 			}
 		}

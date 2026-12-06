@@ -2,15 +2,26 @@ package handler
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 )
 
+func (h *Handler) GetWineLabelImage(c *gin.Context) {
+	path, contentType, err := h.Service.GetRegisteredWineLabelImage(c.Param("imageID"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "label image not found"})
+		return
+	}
+	c.Header("Content-Type", contentType)
+	c.File(path)
+}
+
 func (h *Handler) UploadLabelImage(c *gin.Context) {
 	file, err := c.FormFile("image")
 	if err != nil {
-		fmt.Println("[UploadLabelImage] form file error:", err)
+		log.Printf("UploadLabelImage form file error: %v", err)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to get image from form data"})
 		return
 	}
@@ -27,7 +38,7 @@ func (h *Handler) UploadLabelImage(c *gin.Context) {
 	// 非同期で処理を実行
 	go func() {
 		if err := h.Service.UploadLabelImage(file, outputFileName); err != nil {
-			fmt.Println("[UploadLabelImage] error:", err)
+			log.Printf("UploadLabelImage error: %v", err)
 		}
 	}()
 }

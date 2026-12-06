@@ -3,15 +3,21 @@ package mcpserver
 import (
 	"context"
 	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"log"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"cellar-app/cloudflareaccess"
 	"cellar-app/dto"
 	"cellar-app/model"
 	"cellar-app/service"
@@ -56,6 +62,14 @@ type WriteService interface {
 	RegisterWineAndBottle(context.Context, dto.CreateWineWithBottleRequest, string, string) (model.Wine, model.Bottle, error)
 }
 
+type PendingWineLabelImageService interface {
+	UploadPendingWineLabelImage(context.Context, []byte, string, string, string) (*service.PendingWineLabelImageInfo, error)
+	ReadPendingWineLabelImage(context.Context, string, string, string) ([]byte, string, error)
+	CancelPendingWineLabelImage(context.Context, string, string, string) error
+	RegisterBottleWithLabelImage(context.Context, uint, model.Bottle, string, string, string, string, string) (model.Bottle, error)
+	RegisterWineAndBottleWithLabelImage(context.Context, dto.CreateWineWithBottleRequest, string, string, string, string, string) (model.Wine, model.Bottle, error)
+}
+
 type emptyInput struct{}
 
 type idInput struct {
@@ -79,12 +93,13 @@ type searchWinesInput struct {
 }
 
 type registerBottleInput struct {
-	WineID         uint   `json:"wine_id"`
-	RowNumber      int    `json:"row_number"`
-	ColumnNumber   int    `json:"column_number"`
-	IsOpened       bool   `json:"is_opened,omitempty"`
-	Note           string `json:"note,omitempty"`
-	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	WineID                  uint   `json:"wine_id"`
+	RowNumber               int    `json:"row_number"`
+	ColumnNumber            int    `json:"column_number"`
+	IsOpened                bool   `json:"is_opened,omitempty"`
+	Note                    string `json:"note,omitempty"`
+	IdempotencyKey          string `json:"idempotency_key,omitempty"`
+	PendingWineLabelImageID string `json:"pending_wine_label_image_id,omitempty"`
 }
 
 type registrationWineInput struct {
@@ -108,9 +123,23 @@ type registrationBottleInput struct {
 }
 
 type registerWineAndBottleInput struct {
-	Wine           registrationWineInput   `json:"wine"`
-	Bottle         registrationBottleInput `json:"bottle"`
-	IdempotencyKey string                  `json:"idempotency_key,omitempty"`
+	Wine                    registrationWineInput   `json:"wine"`
+	Bottle                  registrationBottleInput `json:"bottle"`
+	IdempotencyKey          string                  `json:"idempotency_key,omitempty"`
+	PendingWineLabelImageID string                  `json:"pending_wine_label_image_id,omitempty"`
+}
+
+type uploadPendingWineLabelImageInput struct {
+	ImageBase64 string `json:"image_base64"`
+	MIMEType    string `json:"mime_type"`
+}
+
+type pendingWineLabelImageIDInput struct {
+	UploadID string `json:"upload_id"`
+}
+
+type listToolOutput[Item any] struct {
+	Items []Item `json:"items"`
 }
 
 func NewHTTPHandler(reader ReadOnlyService, writers ...WriteService) http.Handler {
@@ -269,9 +298,15 @@ func registerTools(server *mcp.Server, reader ReadOnlyService, writers ...WriteS
 		return
 	}
 	writer := writers[0]
-	mcp.AddTool(server, tool("search_wines", "Searches existing cellar wines using database facts. Provide at least one of producer, name, or vintage. Results are partial-match candidates, not identity confirmation; always compare them and ask the user when ambiguous.", searchWinesObjectSchema), func(_ context.Context, _ *mcp.CallToolRequest, input searchWinesInput) (*mcp.CallToolResult, []dto.WineDTO, error) {
+	pendingWineLabelImageWriter, supportsPendingWineLabelImages := writer.(PendingWineLabelImageService)
+	if supportsPendingWineLabelImages {
+		registerWineRegistrationApp(server)
+		registerPendingWineLabelImageTools(server, pendingWineLabelImageWriter)
+	}
+
+	mcp.AddTool(server, tool("search_wines", "Searches existing cellar wines using database facts. Provide at least one of producer, name, or vintage. Results are returned in an items array and are partial-match candidates, not identity confirmation; always compare them and ask the user when ambiguous.", searchWinesObjectSchema), func(_ context.Context, _ *mcp.CallToolRequest, input searchWinesInput) (*mcp.CallToolResult, listToolOutput[dto.WineDTO], error) {
 		if err := validateWineSearch(input); err != nil {
-			return nil, nil, err
+			return nil, listToolOutput[dto.WineDTO]{}, err
 		}
 		limit := input.Limit
 		if limit == 0 {
@@ -279,11 +314,11 @@ func registerTools(server *mcp.Server, reader ReadOnlyService, writers ...WriteS
 		}
 		result, err := writer.SearchWines(input.Producer, input.Name, input.Vintage, input.CountryID, limit)
 		if err != nil {
-			return nil, nil, safeReadError(err)
+			return nil, listToolOutput[dto.WineDTO]{}, safeReadError(err)
 		}
-		return nil, nonNil(result), nil
+		return nil, listToolOutput[dto.WineDTO]{Items: nonNil(result)}, nil
 	})
-	mcp.AddTool(server, toolWithHints("register_bottle", "Adds one physical bottle to an existing wine. This changes cellar inventory. Call only once after presenting the exact wine and bottle/shelf details and receiving the user's explicit affirmative confirmation; this tool cannot verify that confirmation.", registerBottleObjectSchema, false), func(ctx context.Context, _ *mcp.CallToolRequest, input registerBottleInput) (*mcp.CallToolResult, map[string]any, error) {
+	mcp.AddTool(server, toolWithHints("register_bottle", "Adds one physical bottle to an existing wine and, when pending_wine_label_image_id is supplied, attaches that session's uploaded label image. This changes cellar inventory. Call only once after presenting the exact wine and bottle/shelf details and receiving the user's explicit affirmative confirmation; this tool cannot verify that confirmation.", registerBottleObjectSchema, false), func(ctx context.Context, req *mcp.CallToolRequest, input registerBottleInput) (*mcp.CallToolResult, map[string]any, error) {
 		if err := validateRegisterBottle(input); err != nil {
 			return nil, nil, err
 		}
@@ -298,7 +333,19 @@ func registerTools(server *mcp.Server, reader ReadOnlyService, writers ...WriteS
 		}
 		opened := input.IsOpened
 		bottle.IsOpened = &opened
-		created, err := writer.RegisterBottle(ctx, input.WineID, bottle, input.IdempotencyKey, hash)
+		var created model.Bottle
+		if input.PendingWineLabelImageID != "" {
+			ownerID, sessionID, err := registrationScope(ctx, req)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !supportsPendingWineLabelImages {
+				return nil, nil, errors.New("pending wine label image registration is not available")
+			}
+			created, err = pendingWineLabelImageWriter.RegisterBottleWithLabelImage(ctx, input.WineID, bottle, input.IdempotencyKey, hash, input.PendingWineLabelImageID, ownerID, sessionID)
+		} else {
+			created, err = writer.RegisterBottle(ctx, input.WineID, bottle, input.IdempotencyKey, hash)
+		}
 		if err != nil {
 			return nil, nil, safeWriteError(err)
 		}
@@ -312,7 +359,7 @@ func registerTools(server *mcp.Server, reader ReadOnlyService, writers ...WriteS
 			"note":          created.Note,
 		}, nil
 	})
-	mcp.AddTool(server, toolWithHints("register_wine_and_bottle", "Atomically creates a new wine and its first physical bottle without sending or storing a label image. This changes cellar records. Call only once after presenting all wine/bottle details and receiving the user's explicit affirmative confirmation; this tool cannot verify that confirmation. Search the cellar first; do not use for ambiguous matches.", registerWineAndBottleObjectSchema, false), func(ctx context.Context, _ *mcp.CallToolRequest, input registerWineAndBottleInput) (*mcp.CallToolResult, map[string]any, error) {
+	mcp.AddTool(server, toolWithHints("register_wine_and_bottle", "Atomically creates a new wine and its first physical bottle. If pending_wine_label_image_id is supplied, attaches that session's uploaded label image as part of the registration. This changes cellar records. Call only once after presenting all wine/bottle details and receiving the user's explicit affirmative confirmation; this tool cannot verify that confirmation. Search the cellar first; do not use for ambiguous matches.", registerWineAndBottleObjectSchema, false), func(ctx context.Context, req *mcp.CallToolRequest, input registerWineAndBottleInput) (*mcp.CallToolResult, map[string]any, error) {
 		if err := validateRegisterWineAndBottle(input); err != nil {
 			return nil, nil, err
 		}
@@ -347,7 +394,20 @@ func registerTools(server *mcp.Server, reader ReadOnlyService, writers ...WriteS
 				Note:         optionalString(input.Bottle.Note),
 			},
 		}
-		wine, bottle, err := writer.RegisterWineAndBottle(ctx, request, input.IdempotencyKey, hash)
+		var wine model.Wine
+		var bottle model.Bottle
+		if input.PendingWineLabelImageID != "" {
+			ownerID, sessionID, err := registrationScope(ctx, req)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !supportsPendingWineLabelImages {
+				return nil, nil, errors.New("pending wine label image registration is not available")
+			}
+			wine, bottle, err = pendingWineLabelImageWriter.RegisterWineAndBottleWithLabelImage(ctx, request, input.IdempotencyKey, hash, input.PendingWineLabelImageID, ownerID, sessionID)
+		} else {
+			wine, bottle, err = writer.RegisterWineAndBottle(ctx, request, input.IdempotencyKey, hash)
+		}
 		if err != nil {
 			return nil, nil, safeWriteError(err)
 		}
@@ -355,14 +415,191 @@ func registerTools(server *mcp.Server, reader ReadOnlyService, writers ...WriteS
 	})
 }
 
-func addListTool[Out any](server *mcp.Server, name, description string, call func() (Out, error)) {
-	mcp.AddTool(server, tool(name, description, emptyObjectSchema), func(context.Context, *mcp.CallToolRequest, emptyInput) (*mcp.CallToolResult, Out, error) {
+const wineRegistrationResourceURI = "ui://cellar-app/wine-registration.html"
+const wineRegistrationResourceMIME = "text/html;profile=mcp-app"
+const defaultMCPAppOrigin = "https://localhost"
+const maxEncodedPendingWineLabelImageBytes = ((service.MaxLabelImageBytes + 2) / 3) * 4
+
+//go:embed wine_registration.html
+var wineRegistrationHTML string
+
+func registerWineRegistrationApp(server *mcp.Server) {
+	server.AddResource(&mcp.Resource{
+		URI:      wineRegistrationResourceURI,
+		Name:     "wine-registration",
+		Title:    "ワイン登録",
+		MIMEType: wineRegistrationResourceMIME,
+		Meta: mcp.Meta{
+			"ui": map[string]any{
+				"csp": map[string]any{
+					"resourceDomains": []string{mcpAppOrigin()},
+				},
+			},
+		},
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		origin, err := validatedMCPAppOrigin()
+		if err != nil {
+			return nil, err
+		}
+		var htmlContent strings.Builder
+		if err := template.Must(template.New("wine-registration").Parse(wineRegistrationHTML)).Execute(&htmlContent, struct {
+			Origin string
+		}{Origin: origin}); err != nil {
+			return nil, fmt.Errorf("rendering wine registration app: %w", err)
+		}
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: wineRegistrationResourceMIME,
+				Text:     htmlContent.String(),
+			}},
+		}, nil
+	})
+}
+
+func registerPendingWineLabelImageTools(server *mcp.Server, writer PendingWineLabelImageService) {
+	startTool := tool("start_wine_registration", "Opens the interactive wine-registration app. Ask the user to select a label photo there; the app uploads it to this server for private, temporary analysis.", emptyObjectSchema)
+	startTool.Meta = mcp.Meta{"ui": map[string]any{"resourceUri": wineRegistrationResourceURI}}
+	mcp.AddTool(server, startTool, func(context.Context, *mcp.CallToolRequest, emptyInput) (*mcp.CallToolResult, map[string]any, error) {
+		return nil, map[string]any{"status": "ready", "message": "Select a wine label photo in the registration app."}, nil
+	})
+
+	mcp.AddTool(server, toolWithHints("upload_pending_wine_label_image", "Uploads a wine label image selected in the MCP App. The base64 input is decoded and validated as JPEG or PNG, stored for 24 hours, and scoped to the authenticated user and MCP session. The response never includes image bytes.", uploadPendingWineLabelImageSchema, false), func(ctx context.Context, req *mcp.CallToolRequest, input uploadPendingWineLabelImageInput) (*mcp.CallToolResult, map[string]any, error) {
+		if len(input.ImageBase64) == 0 || len(input.ImageBase64) > maxEncodedPendingWineLabelImageBytes {
+			return nil, nil, errors.New("image data must not exceed 5 MiB after decoding")
+		}
+		ownerID, sessionID, err := registrationScope(ctx, req)
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err := base64.StdEncoding.DecodeString(input.ImageBase64)
+		if err != nil {
+			return nil, nil, errors.New("image_base64 must be valid standard base64")
+		}
+		uploaded, err := writer.UploadPendingWineLabelImage(ctx, data, input.MIMEType, ownerID, sessionID)
+		if err != nil {
+			return nil, nil, safePendingWineLabelImageError(err)
+		}
+		return nil, map[string]any{
+			"upload_id":  uploaded.ID,
+			"mime_type":  uploaded.MIMEType,
+			"expires_at": uploaded.ExpiresAt,
+		}, nil
+	})
+
+	server.AddTool(toolWithHints("get_pending_wine_label_image", "Returns the selected session's unexpired pending wine label image as MCP Image Content for visual analysis. Only the authenticated owner and originating MCP session can read it; the response contains the actual image, not base64 text.", pendingWineLabelImageIDSchema, true), func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var input pendingWineLabelImageIDInput
+		if err := json.Unmarshal(req.Params.Arguments, &input); err != nil || !validImageID(input.UploadID) {
+			return nil, errors.New("upload_id must be a valid upload identifier")
+		}
+		ownerID, sessionID, err := registrationScope(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		data, contentType, err := writer.ReadPendingWineLabelImage(ctx, input.UploadID, ownerID, sessionID)
+		if err != nil {
+			return nil, safePendingWineLabelImageError(err)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.ImageContent{Data: data, MIMEType: contentType}},
+		}, nil
+	})
+
+	mcp.AddTool(server, toolWithHints("cancel_pending_wine_label_image", "Cancels this session's pending wine label image upload and deletes its temporary file. Registered images cannot be canceled or deleted with this tool.", pendingWineLabelImageIDSchema, false), func(ctx context.Context, req *mcp.CallToolRequest, input pendingWineLabelImageIDInput) (*mcp.CallToolResult, map[string]any, error) {
+		if !validImageID(input.UploadID) {
+			return nil, nil, errors.New("upload_id must be a valid upload identifier")
+		}
+		ownerID, sessionID, err := registrationScope(ctx, req)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := writer.CancelPendingWineLabelImage(ctx, input.UploadID, ownerID, sessionID); err != nil {
+			return nil, nil, safePendingWineLabelImageError(err)
+		}
+		return nil, map[string]any{"cancelled": true}, nil
+	})
+}
+
+func registrationScope(ctx context.Context, req *mcp.CallToolRequest) (string, string, error) {
+	ownerID, ok := cloudflareaccess.SubjectFromContext(ctx)
+	if !ok {
+		return "", "", errors.New("authenticated user identity is unavailable")
+	}
+	session, ok := req.GetSession().(*mcp.ServerSession)
+	if !ok || session.ID() == "" {
+		return "", "", errors.New("MCP session identity is unavailable")
+	}
+	return ownerID, session.ID(), nil
+}
+
+func safePendingWineLabelImageError(err error) error {
+	log.Printf("MCP pending wine label image operation failed: %v", err)
+	switch {
+	case errors.Is(err, service.ErrInvalidPendingWineLabelImage):
+		return errors.New("The image must be a valid JPEG or PNG up to 5 MiB.")
+	case errors.Is(err, service.ErrPendingWineLabelImageUnavailable), errors.Is(err, gorm.ErrRecordNotFound):
+		return errors.New("The upload was not found, has expired, or is not available in this session.")
+	case errors.Is(err, service.ErrPendingWineLabelImageStorageFailed):
+		return errors.New("The image could not be stored. Please try selecting it again.")
+	default:
+		return errors.New("The pending wine label image operation failed. Please try again.")
+	}
+}
+
+func validImageID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for index, char := range id {
+		isSeparator := index == 8 || index == 13 || index == 18 || index == 23
+		if isSeparator != (char == '-') {
+			return false
+		}
+		if !isSeparator && !(char >= '0' && char <= '9') && !(char >= 'a' && char <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func mcpAppOrigin() string {
+	configured := strings.TrimSpace(os.Getenv("MCP_APP_ORIGIN"))
+	if configured == "" {
+		return defaultMCPAppOrigin
+	}
+	origin, err := normalizeMCPAppOrigin(configured)
+	if err != nil {
+		return defaultMCPAppOrigin
+	}
+	return origin
+}
+
+func validatedMCPAppOrigin() (string, error) {
+	configured := strings.TrimSpace(os.Getenv("MCP_APP_ORIGIN"))
+	if configured == "" {
+		configured = defaultMCPAppOrigin
+	}
+	return normalizeMCPAppOrigin(configured)
+}
+
+func normalizeMCPAppOrigin(origin string) (string, error) {
+	origin = strings.TrimRight(origin, "/")
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		(parsed.Scheme != "https" && !(parsed.Scheme == "http" && (parsed.Hostname() == "localhost" || parsed.Hostname() == "127.0.0.1"))) ||
+		(parsed.Path != "" && parsed.Path != "/") {
+		return "", errors.New("MCP_APP_ORIGIN must be an HTTPS origin (HTTP is allowed only for localhost)")
+	}
+	return origin, nil
+}
+
+func addListTool[Item any](server *mcp.Server, name, description string, call func() ([]Item, error)) {
+	mcp.AddTool(server, tool(name, description+" Results are returned in an items array.", emptyObjectSchema), func(context.Context, *mcp.CallToolRequest, emptyInput) (*mcp.CallToolResult, listToolOutput[Item], error) {
 		output, err := call()
 		if err != nil {
-			var zero Out
-			return nil, zero, safeReadError(err)
+			return nil, listToolOutput[Item]{}, safeReadError(err)
 		}
-		return nil, output, nil
+		return nil, listToolOutput[Item]{Items: nonNil(output)}, nil
 	})
 }
 
@@ -588,13 +825,21 @@ var (
 		"country_id": map[string]any{"type": "integer", "minimum": 1, "maximum": maxRecordID},
 		"limit":      map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum candidates; defaults to 10."},
 	}, nil)
+	uploadPendingWineLabelImageSchema = objectSchema(map[string]any{
+		"image_base64": map[string]any{"type": "string", "minLength": 1, "maxLength": maxEncodedPendingWineLabelImageBytes, "description": "Base64 JPEG or PNG wine label image selected in the MCP App; maximum decoded size 5 MiB."},
+		"mime_type":    map[string]any{"type": "string", "enum": []string{"image/jpeg", "image/png"}},
+	}, []string{"image_base64", "mime_type"})
+	pendingWineLabelImageIDSchema = objectSchema(map[string]any{
+		"upload_id": map[string]any{"type": "string", "format": "uuid", "minLength": 36, "maxLength": 36},
+	}, []string{"upload_id"})
 	registerBottleObjectSchema = objectSchema(map[string]any{
-		"wine_id":         map[string]any{"type": "integer", "minimum": 1, "maximum": maxRecordID},
-		"row_number":      map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
-		"column_number":   map[string]any{"type": "integer", "minimum": 1, "maximum": 2147483647},
-		"is_opened":       map[string]any{"type": "boolean"},
-		"note":            map[string]any{"type": "string", "maxLength": 2000},
-		"idempotency_key": idempotencyKeySchema,
+		"wine_id":                     map[string]any{"type": "integer", "minimum": 1, "maximum": maxRecordID},
+		"row_number":                  map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
+		"column_number":               map[string]any{"type": "integer", "minimum": 1, "maximum": 2147483647},
+		"is_opened":                   map[string]any{"type": "boolean"},
+		"note":                        map[string]any{"type": "string", "maxLength": 2000},
+		"idempotency_key":             idempotencyKeySchema,
+		"pending_wine_label_image_id": map[string]any{"type": "string", "format": "uuid", "minLength": 36, "maxLength": 36},
 	}, []string{"wine_id", "row_number", "column_number"})
 	registerWineAndBottleObjectSchema = objectSchema(map[string]any{
 		"wine": objectSchema(map[string]any{
@@ -615,7 +860,8 @@ var (
 			"is_opened":     map[string]any{"type": "boolean"},
 			"note":          map[string]any{"type": "string", "maxLength": 2000},
 		}, []string{"row_number", "column_number"}),
-		"idempotency_key": idempotencyKeySchema,
+		"idempotency_key":             idempotencyKeySchema,
+		"pending_wine_label_image_id": map[string]any{"type": "string", "format": "uuid", "minLength": 36, "maxLength": 36},
 	}, []string{"wine", "bottle"})
 	idempotencyKeySchema = map[string]any{"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]*$"}
 )

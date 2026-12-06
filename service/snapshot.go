@@ -2,6 +2,7 @@ package service
 
 import (
 	"cellar-app/model"
+	"context"
 	"fmt"
 	"time"
 
@@ -161,8 +162,23 @@ func (s *Service) StartDailySnapshotScheduler() error {
 		return err
 	}
 
+	_, err = snapshotScheduler.AddFunc("0 * * * *", func() {
+		deleted, err := s.CleanExpiredPendingWineLabelImages(context.Background(), time.Now())
+		if err != nil {
+			fmt.Printf("[Scheduler] Pending wine label image cleanup failed after deleting %d image(s): %v\n", deleted, err)
+			return
+		}
+		if deleted > 0 {
+			fmt.Printf("[Scheduler] Deleted %d expired pending wine label image(s)\n", deleted)
+		}
+	})
+	if err != nil {
+		fmt.Printf("[Scheduler] Error registering pending wine label image cleanup job: %v\n", err)
+		return err
+	}
+
 	snapshotScheduler.Start()
-	fmt.Println("[Scheduler] Daily snapshot scheduler started (0:00 UTC)")
+	fmt.Println("[Scheduler] Snapshot and pending wine label image cleanup scheduler started")
 	return nil
 }
 

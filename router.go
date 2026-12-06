@@ -62,6 +62,7 @@ func SetupRouter(h *handler.Handler, mcpHandler http.Handler, mcpAuth gin.Handle
 	r.DELETE("/designation_types/:id", h.DeleteDesignationType)
 
 	r.POST("/label_image", h.UploadLabelImage) // For testing image upload
+	r.GET("/labels/:imageID", h.GetWineLabelImage)
 
 	// Stats endpoints
 	r.GET("/stats", h.GetStats)

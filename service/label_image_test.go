@@ -18,7 +18,7 @@ func TestSaveLabelImageBytesConvertsPNGAndRejectsUnsafeInput(t *testing.T) {
 	t.Cleanup(func() { IMAGE_OUTPUT_DIR = originalDir })
 
 	var source bytes.Buffer
-	imageData := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	imageData := image.NewRGBA(image.Rect(0, 0, 600, 200))
 	imageData.Set(0, 0, color.White)
 	if err := png.Encode(&source, imageData); err != nil {
 		t.Fatal(err)
@@ -31,10 +31,14 @@ func TestSaveLabelImageBytesConvertsPNGAndRejectsUnsafeInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := jpeg.Decode(thumbnail); err != nil {
+	decodedThumbnail, err := jpeg.Decode(thumbnail)
+	if err != nil {
 		t.Fatalf("saved thumbnail is not JPEG: %v", err)
 	}
 	thumbnail.Close()
+	if got := decodedThumbnail.Bounds().Size(); got.X != 300 || got.Y != 100 {
+		t.Fatalf("thumbnail size = %dx%d, want 300x100 like the web upload", got.X, got.Y)
+	}
 
 	if err := service.SaveLabelImageBytes(source.Bytes(), "thumb_legacy.png", ""); err != nil {
 		t.Fatalf("legacy HTTP filename format should remain accepted: %v", err)

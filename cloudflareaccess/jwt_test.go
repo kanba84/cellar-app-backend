@@ -41,7 +41,7 @@ func TestMiddlewareRejectsInvalidAssertionsAndAllowsValidAssertion(t *testing.T)
 	now := time.Now()
 	validClaims := map[string]any{
 		"iss": config.Issuer, "aud": []string{config.Audience},
-		"exp": now.Add(time.Minute).Unix(), "nbf": now.Add(-time.Minute).Unix(),
+		"sub": "user-1", "exp": now.Add(time.Minute).Unix(), "nbf": now.Add(-time.Minute).Unix(),
 	}
 
 	tests := []struct {

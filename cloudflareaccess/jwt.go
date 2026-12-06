@@ -85,8 +85,16 @@ type jwtHeader struct {
 type jwtClaims struct {
 	Issuer    string          `json:"iss"`
 	Audience  json.RawMessage `json:"aud"`
+	Subject   string          `json:"sub"`
 	ExpiresAt json.Number     `json:"exp"`
 	NotBefore json.Number     `json:"nbf"`
+}
+
+type subjectContextKey struct{}
+
+func SubjectFromContext(ctx context.Context) (string, bool) {
+	subject, ok := ctx.Value(subjectContextKey{}).(string)
+	return subject, ok && subject != ""
 }
 
 func LoadConfigFromEnv() (Config, error) {
@@ -159,11 +167,13 @@ func NewMiddleware(config Config, fetcher KeyFetcher) (gin.HandlerFunc, error) {
 			reject(c, "missing_assertion")
 			return
 		}
-		reason := verifyAssertion(c.Request.Context(), token, config, cache, time.Now())
+		var subject string
+		reason := verifyAssertionWithSubject(c.Request.Context(), token, config, cache, time.Now(), &subject)
 		if reason != "" {
 			reject(c, reason)
 			return
 		}
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), subjectContextKey{}, subject))
 		log.Printf("Cloudflare Access authentication succeeded: method=%q path=%q", c.Request.Method, c.Request.URL.Path)
 		c.Next()
 	}, nil
@@ -175,6 +185,10 @@ func reject(c *gin.Context, reason string) {
 }
 
 func verifyAssertion(ctx context.Context, token string, config Config, cache *keyCache, now time.Time) string {
+	return verifyAssertionWithSubject(ctx, token, config, cache, now, nil)
+}
+
+func verifyAssertionWithSubject(ctx context.Context, token string, config Config, cache *keyCache, now time.Time, subject *string) string {
 	if len(token) > maxJWTSize {
 		return "malformed_jwt"
 	}
@@ -236,6 +250,12 @@ func verifyAssertion(ctx context.Context, token string, config Config, cache *ke
 	}
 	if nbf > now.Unix() {
 		return "not_yet_valid_or_invalid_nbf"
+	}
+	if subject != nil {
+		if claims.Subject == "" || len(claims.Subject) > 255 {
+			return "missing_or_invalid_subject"
+		}
+		*subject = claims.Subject
 	}
 	return ""
 }
